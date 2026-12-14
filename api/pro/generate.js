@@ -1,0 +1,301 @@
+// POST /api/pro/generate — jalankan AI (Gemini / Kie GPT-6.2 Sol) pakai kunci server.
+// Env vars: GEMINI_API_KEY, KIE_API_KEY, PRO_CODES (format sama seperti verify.js).
+// Request (dari frontend):
+//   {code, plan, engine, kind, model, instructions, userText, isRevise, image}
+//   - plan 'pro' wajib kode valid & belum kedaluwarsa (dicek ulang di tiap panggilan,
+//     jadi kode yang kedaluwarsa di tengah masa Premium langsung berhenti bisa dipakai);
+//     plan 'free' diterima dengan code '' (kuota gratis ditegakkan sisi browser).
+//   - engine 'gemini' -> Gemini API (model dari field model);
+//     engine 'kie' -> GPT-6.2 Sol GPT-6.2 Sol (model gpt-6-2-sol).
+// Response: 200 {ok:true, text:"..."}.
+//   kind 'generate': text = SATU file HTML lengkap. kind 'chat': text = jawaban teks biasa.
+// Error provider: 502/500 {ok:false, error:"..."}.
+// Kunci TIDAK PERNAH dikembalikan ke browser.
+
+function parseCodes(raw) {
+  const list = [];
+  if (!raw) return list;
+  const s = String(raw).trim();
+  if (!s) return list;
+  if (s.startsWith('[')) {
+    try {
+      const arr = JSON.parse(s);
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          if (!item || typeof item !== 'object') continue;
+          const code = String(item.code || '').trim();
+          if (!code) continue;
+          list.push({ code, until: item.until ? String(item.until).trim() : null });
+        }
+      }
+    } catch (e) { /* format salah -> daftar kosong */ }
+    return list;
+  }
+  for (const part of s.split(',')) {
+    const p = part.trim();
+    if (!p) continue;
+    const i = p.indexOf(':');
+    if (i === -1) list.push({ code: p, until: null });
+    else list.push({ code: p.slice(0, i).trim(), until: p.slice(i + 1).trim() || null });
+  }
+  return list;
+}
+
+function checkCode(code) {
+  const c = String(code || '').trim();
+  if (!c) return { valid: false, reason: 'invalid' };
+  const entry = parseCodes(process.env.PRO_CODES).find((e) => e.code === c);
+  if (!entry) return { valid: false, reason: 'invalid' };
+  if (entry.until) {
+    const until = entry.until.includes('T')
+      ? new Date(entry.until)
+      : new Date(entry.until + 'T23:59:59+07:00');
+    if (!isNaN(until.getTime()) && Date.now() > until.getTime()) {
+      return { valid: false, reason: 'expired', until: entry.until };
+    }
+  }
+  return { valid: true, until: entry.until || null };
+}
+
+async function readBody(req, limit) {
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'object') return req.body;
+    if (typeof req.body === 'string') {
+      try { return JSON.parse(req.body); } catch (e) { return {}; }
+    }
+  }
+  return new Promise((resolve) => {
+    let data = '';
+    req.on('data', (chunk) => {
+      data += chunk;
+      if (data.length > limit) { try { req.destroy(); } catch (e) {} resolve({}); }
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(data || '{}')); } catch (e) { resolve({}); }
+    });
+    req.on('error', () => resolve({}));
+  });
+}
+
+async function callGemini(apiKey, model, instructions, userText, image) {
+  const allowed = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+  const m = allowed.includes(model) ? model : 'gemini-3.5-flash-lite';
+  const parts = [{ text: instructions + '\n\n' + userText }];
+  if (image && image.data) {
+    parts.push({ inlineData: { mimeType: image.mimeType || 'image/png', data: image.data } });
+  }
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + m +
+    ':generateContent?key=' + encodeURIComponent(apiKey);
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ contents: [{ parts }] }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) {
+    const msg = (data && data.error && data.error.message) || ('Gemini membalas error (' + r.status + ')');
+    const err = new Error(msg);
+    err.status = r.status;
+    throw err;
+  }
+  const text = (data && data.candidates || [])
+    .flatMap((c) => (c.content && c.content.parts) || [])
+    .map((p) => p.text || '')
+    .join('');
+  if (!text) throw new Error('Gemini tidak mengembalikan jawaban.');
+  return text;
+}
+
+/* Ekstrak teks jawaban dari respons Kie — tahan terhadap beberapa bentuk:
+   output_text, output[].content[].text (string atau array), amplop Kie
+   {code,msg,data}, choices (gaya Chat Completions), dan {response:{...}}. */
+function extractKieText(data) {
+  if (!data) return '';
+  if (data.data && typeof data.data === 'object') {
+    const inner = extractKieText(data.data);
+    if (inner) return inner;
+  }
+  if (typeof data.output_text === 'string' && data.output_text.trim()) return data.output_text;
+  if (typeof data.text === 'string' && data.text.trim()) return data.text;
+  if (Array.isArray(data.output)) {
+    let out = '';
+    data.output.forEach((o) => {
+      if (!o) return;
+      if (typeof o.content === 'string') { out += o.content; return; }
+      if (Array.isArray(o.content)) {
+        o.content.forEach((c) => { if (c && typeof c.text === 'string') out += c.text; });
+      } else if (typeof o.text === 'string') out += o.text;
+    });
+    if (out.trim()) return out;
+  }
+  if (Array.isArray(data.choices)) {
+    const ch = data.choices[0];
+    if (ch && ch.message && typeof ch.message.content === 'string' && ch.message.content.trim()) return ch.message.content;
+    if (ch && typeof ch.text === 'string' && ch.text.trim()) return ch.text;
+    if (ch && ch.delta && typeof ch.delta.content === 'string' && ch.delta.content.trim()) return ch.delta.content;
+  }
+  if (data.response && typeof data.response === 'object') {
+    const inner = extractKieText(data.response);
+    if (inner) return inner;
+  }
+  return '';
+}
+
+async function callKie(apiKey, instructions, userText, image) {
+  /* Bentuk permintaan disamakan PERSIS dengan jalur langsung di browser yang
+     sudah terbukti jalan: tanpa header Accept (Kie menolaknya dengan 406),
+     instructions sebagai field terpisah, input sebagai array pesan. */
+  const content = [{ type: 'input_text', text: userText }];
+  if (image && image.data) {
+    content.push({ type: 'input_image', image_url: 'data:' + (image.mimeType || 'image/png') + ';base64,' + image.data });
+  }
+  const r = await fetch('https://api.kie.ai/codex/v1/responses', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + apiKey,
+    },
+    body: JSON.stringify({
+      model: 'gpt-6-2-sol',
+      instructions,
+      input: [{ role: 'user', content }],
+      reasoning: { effort: 'low' },
+      stream: true,
+    }),
+  });
+  const contentType = (r.headers && r.headers.get && r.headers.get('content-type')) || '';
+  if (!r.ok) {
+    const data = await r.json().catch(() => null);
+    const raw = data && (data.error || data.message || data.msg);
+    const msg = (typeof raw === 'string' ? raw : raw ? JSON.stringify(raw) : null) ||
+      ('GPT-6.2 Sol membalas error (' + r.status + ')');
+    const err = new Error(msg);
+    err.status = r.status;
+    throw err;
+  }
+  if (contentType.indexOf('text/event-stream') !== -1 && r.body && r.body.getReader) {
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let fullText = '';
+    let finalResponse = null;
+    let streamError = null;
+    const handleData = (payload) => {
+      if (!payload || payload === '[DONE]') return;
+      let ev = null;
+      try { ev = JSON.parse(payload); } catch (e) { return; }
+      if (!ev) return;
+      if (ev.type === 'response.output_text.delta' && typeof ev.delta === 'string') fullText += ev.delta;
+      else if (ev.type === 'response.output_text.done' && typeof ev.text === 'string' && !fullText) fullText = ev.text;
+      else if (ev.type === 'response.completed' && ev.response) finalResponse = ev.response;
+      else if (ev.type === 'response.failed') {
+        const fe = ev.response && ev.response.error;
+        streamError = new Error('GPT-6.2 Sol gagal menyelesaikan permintaan' + (fe && fe.message ? ': ' + String(fe.message).slice(0, 180) : '.'));
+      } else if (ev.type === 'error') {
+        streamError = new Error('GPT-6.2 Sol membalas error saat streaming' + (ev.message ? ': ' + String(ev.message).slice(0, 180) : '.'));
+      } else if (Array.isArray(ev.choices)) {
+        const ch = ev.choices[0] && ev.choices[0].delta && ev.choices[0].delta.content;
+        if (typeof ch === 'string' && ch) fullText += ch;
+      }
+    };
+    const handleBlock = (block) => {
+      block.split('\n').forEach((line) => {
+        const ln = line.trim();
+        if (ln.indexOf('data:') === 0) handleData(ln.slice(5).trim());
+      });
+    };
+    for (;;) {
+      const res = await reader.read();
+      if (res.done) { buffer += decoder.decode(); break; }
+      buffer += decoder.decode(res.value, { stream: true }).replace(/\r\n/g, '\n');
+      let idx = buffer.indexOf('\n\n');
+      while (idx !== -1) {
+        handleBlock(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 2);
+        idx = buffer.indexOf('\n\n');
+      }
+    }
+    if (buffer.trim()) handleBlock(buffer);
+    if (streamError) throw streamError;
+    if (fullText) return fullText;
+    if (finalResponse) {
+      const t = extractKieText(finalResponse);
+      if (t) return t;
+    }
+    throw new Error('GPT-6.2 Sol tidak mengembalikan jawaban.');
+  }
+  /* Bukan SSE (JSON biasa): ekstrak dengan parser yang sama. */
+  const data = await r.json().catch(() => null);
+  const t = extractKieText(data);
+  if (t) return t;
+  const code = data && typeof data.code !== 'undefined' ? data.code : null;
+  const msg = data && (data.msg || data.message);
+  if (code !== null && code !== 200) {
+    throw new Error(typeof msg === 'string' && msg ? msg : ('GPT-6.2 Sol membalas error (' + code + ')'));
+  }
+  if (data && data.status && data.status !== 'completed') {
+    throw new Error('GPT-6.2 Sol belum selesai menjawab (status: ' + String(data.status) + ') — coba lagi sebentar lagi.');
+  }
+  throw new Error('GPT-6.2 Sol tidak mengembalikan jawaban.');
+}
+
+module.exports = async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  if (req.method !== 'POST') {
+    res.status(405).json({ ok: false, error: 'Method tidak diizinkan' });
+    return;
+  }
+  const body = await readBody(req, 10 * 1024 * 1024);
+  const plan = String(body.plan || 'free');
+  if (plan === 'pro') {
+    const result = checkCode(body.code);
+    if (!result.valid) {
+      res.status(401).json({
+        ok: false,
+        error: result.reason === 'expired' ? 'Kode akses sudah kedaluwarsa' : 'Kode akses tidak valid',
+      });
+      return;
+    }
+  }
+  const engine = String(body.engine || '');
+  const instructions = String(body.instructions || '');
+  const userText = String(body.userText || '');
+  if (!instructions && !userText) {
+    res.status(400).json({ ok: false, error: 'Perintah kosong.' });
+    return;
+  }
+  try {
+    let text;
+    if (engine === 'kie') {
+      const key = process.env.KIE_API_KEY;
+      if (!key) {
+        res.status(500).json({ ok: false, error: 'Kunci API server belum diisi, hubungi developer.' });
+        return;
+      }
+      text = await callKie(key, instructions, userText, body.image || null);
+    } else if (engine === 'gemini') {
+      const key = process.env.GEMINI_API_KEY;
+      if (!key) {
+        res.status(500).json({ ok: false, error: 'Kunci API server belum diisi, hubungi developer.' });
+        return;
+      }
+      text = await callGemini(key, body.model, instructions, userText, body.image || null);
+    } else {
+      res.status(400).json({ ok: false, error: 'Engine tidak dikenal.' });
+      return;
+    }
+    res.status(200).json({ ok: true, text });
+  } catch (e) {
+    const status = e && e.status;
+    let msg = (e && e.message) || 'AI server gagal.';
+    /* Privasi: nama penyedia 'Kie' tidak boleh bocor ke pengguna — sebut
+       modelnya saja (GPT-6.2 Sol). Bersihkan dari pesan apa pun, termasuk
+       pesan asli dari penyedia. */
+    msg = String(msg).replace(/Kie\.ai/gi, 'GPT-6.2 Sol').replace(/\bKie\b/g, 'GPT-6.2 Sol');
+    if (status === 401 || status === 403) msg = 'Kunci API server bermasalah, hubungi developer.';
+    else if (status === 429) msg = 'Kuota API server habis, coba lagi nanti.';
+    else if (status === 503) msg = 'Server AI sedang sibuk, coba lagi sebentar lagi.';
+    else if (/insufficient|balance isn.t enough|top up/i.test(msg)) msg = 'Saldo kredit GPT-6.2 Sol habis — perlu top up, hubungi developer.';
+    res.status(502).json({ ok: false, error: msg });
+  }
+};
