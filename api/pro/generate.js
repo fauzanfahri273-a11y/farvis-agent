@@ -243,14 +243,18 @@ async function callKie(apiKey, instructions, userText, image) {
 // tiap permintaan yang benar-benar dikirim ke Gemini dicatat ke
 // server otak Farvis, dipisah Flash Lite dan 3.8 Flash, reset
 // mengikuti hari kuota Google (tengah malam Pacific, ~15.00 WIB).
-async function recordGeminiUsage(model) {
+// v8.21 (Bos): kalau Google membalas kuota habis/429 untuk model itu,
+// model ditandai penuh (500/500 atau 20/20) sampai reset, supaya
+// penghitung tidak menampilkan angka kecil yang menyesatkan padahal
+// di Google sudah full. Batas 500/20 tetap perkiraan.
+async function recordGeminiUsage(model, exhausted) {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 1500);
     await fetch('https://farvis-ai.cacing-io-fahri.workers.dev/gemini-usage/record', {
       method: 'POST', signal: ctrl.signal,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model }),
+      body: JSON.stringify(exhausted ? { model, exhausted: true } : { model }),
     }).catch(() => null);
     clearTimeout(timer);
   } catch (e) { /* penghitung gagal tidak boleh menggagalkan jawaban */ }
@@ -312,10 +316,17 @@ module.exports = async (req, res) => {
       }
       const geminiModel = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'].includes(body.model)
         ? body.model : 'gemini-3.5-flash-lite';
+      let quotaExhausted = false;
       try {
         text = await callGemini(key, geminiModel, instructions, userText, body.image || null);
+      } catch (e) {
+        if (e && (e.status === 429 || /quota|resource_exhausted|too many requests/i.test(String(e.message || '')))) {
+          quotaExhausted = true;
+          await recordGeminiUsage(geminiModel, true);
+        }
+        throw e;
       } finally {
-        await recordGeminiUsage(geminiModel);
+        if (!quotaExhausted) await recordGeminiUsage(geminiModel);
       }
     } else {
       res.status(400).json({ ok: false, error: 'Engine tidak dikenal.' });
