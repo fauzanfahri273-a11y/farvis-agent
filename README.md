@@ -7,5 +7,5 @@ Website resmi Farvis Agent (tampilan putih, logo FA) + server backend.
 - `api/pro/verify.js` — cek kode Pro.
 - `api/health.js` — cek server hidup.
 
-Env vars (di Vercel): `GEMINI_API_KEY`, `KIE_API_KEY`, `PRO_CODES`.
+Env vars (di Vercel): `GEMINI_API_KEY`, `KIE_API_KEY`, `PRO_CODES`, `META_APP_ID`, `META_APP_SECRET`, `META_THREADS_APP_ID`, `META_THREADS_APP_SECRET`, `META_TOKEN_ENCRYPTION_KEY` (opsional), `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` (opsional).
 APK Android: https://github.com/fauzanfahri273-a11y/farvis-agent/releases
