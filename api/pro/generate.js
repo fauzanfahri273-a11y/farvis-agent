@@ -1,5 +1,19 @@
 // POST /api/pro/generate — jalankan AI (Gemini / Kie GPT-6.2 Sol) pakai kunci server.
-// Env vars: GEMINI_API_KEY, KIE_API_KEY, PRO_CODES (format sama seperti verify.js).
+// Env vars: GEMINI_API_KEY, KIE_API_KEY, GROQ_API_KEY, PRO_CODES (format sama seperti verify.js).
+// YupiAI (Bos 16 Des 2026): DeepSeek V4.1 Flash 1214, Qwen3.7 Flash,
+// Claude Sonnet 5.5, GPT-6.2 Sol — satu key per model di env
+// YUPI_DEEPSEEK_API_KEY / YUPI_QWEN_API_KEY / YUPI_CLAUDE_API_KEY /
+// YUPI_GPT_API_KEY, gateway OpenAI-compatible. Engine berbayar:
+// wajib Pro/developer. GPT memakai key Yupi dulu bila ada.
+// Groq (Bos 16 Des 2026): CADANGAN TERSEMBUNYI di belakang Farvis AI.
+// Bukan mode yang terlihat pengguna. Hanya dipakai bila bantuan
+// Gemini Flash Lite kena kuota habis/429 (atau worker otak Farvis
+// meminta engine 'groq' dengan fallback:true saat Gemini cooldown),
+// Teks memakai model Groq teks; gambar memakai model vision Groq
+// qwen/qwen3.8-27b dengan key yang sama (rantai Bos 16 Des 2026:
+// AI analisis gambar -> Farvis memeriksa/menentukan -> Groq teks
+// membantu bila perlu). Mode Gemini pilihan
+// pengguna (3.8 Flash) TIDAK dialihkan ke Groq.
 // Request (dari frontend):
 //   {code, plan, engine, kind, model, instructions, userText, isRevise, image}
 //   - plan 'pro' wajib kode valid & belum kedaluwarsa (dicek ulang di tiap panggilan,
@@ -11,6 +25,86 @@
 //   kind 'generate': text = SATU file HTML lengkap. kind 'chat': text = jawaban teks biasa.
 // Error provider: 502/500 {ok:false, error:"..."}.
 // Kunci TIDAK PERNAH dikembalikan ke browser.
+
+// Audit keamanan 16 Des 2026: perbandingan kode Pro constant-time,
+// rate limit per IP (best-effort per instance serverless), dan engine
+// berbayar (GPT-6.2 Sol) wajib Pro/developer walau plan dikirim 'free'
+// — sebelumnya siapa pun bisa memanggil API langsung dan menguras
+// kredit/kuota tanpa membuka APK.
+const crypto = require('crypto');
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+const _rl = new Map();
+function clientIp(req) {
+  return String((req.headers && (req.headers['x-forwarded-for'] || req.headers['x-real-ip'])) || 'unknown')
+    .split(',')[0].trim() || 'unknown';
+}
+function rateLimited(req, bucket, maxPerMin) {
+  const ip = clientIp(req);
+  const key = bucket + ':' + ip;
+  const now = Date.now();
+  let e = _rl.get(key);
+  if (!e || now - e.start > 60000) { e = { start: now, n: 0 }; _rl.set(key, e); }
+  e.n += 1;
+  if (_rl.size > 5000) _rl.clear();
+  return e.n > maxPerMin;
+}
+
+// Batas chat tes website (Bos 16 Des 2026): pengunjung website hanya
+// boleh mengirim WEB_DAILY_LIMIT pesan gratis per hari (per IP, hari
+// Asia/Jakarta) supaya kuota Gemini gratis tidak habis oleh chat tes.
+// Hanya permintaan dari origin website yang dibatasi; APK tidak kena.
+// Penghitung di Upstash Redis bila env-nya ada (akurat antar-instance),
+// kalau tidak, best-effort per instance serverless seperti rate limit.
+const WEB_ORIGIN = 'https://fauzanfahri273-a11y.github.io';
+const WEB_DAILY_LIMIT = 3;
+const _webDay = new Map();
+function webDayKey(req) {
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date());
+  return 'farvis:webchat:' + day + ':' + clientIp(req);
+}
+function redisCfg() {
+  const url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '';
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '';
+  return url && token ? { url: url.replace(/\/$/, ''), token } : null;
+}
+async function redisCmd(cmd) {
+  const cfg = redisCfg(); if (!cfg) return null;
+  const r = await fetch(cfg.url, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(cmd),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('redis_' + r.status);
+  return d.result;
+}
+async function webChatUsed(req) {
+  const key = webDayKey(req);
+  try {
+    const v = await redisCmd(['GET', key]);
+    if (v !== null && v !== undefined) return Number(v) || 0;
+  } catch (e) { /* jatuh ke penghitung lokal */ }
+  return _webDay.get(key) || 0;
+}
+async function webChatIncrement(req) {
+  const key = webDayKey(req);
+  _webDay.set(key, (_webDay.get(key) || 0) + 1);
+  if (_webDay.size > 5000) _webDay.clear();
+  try {
+    const v = await redisCmd(['INCR', key]);
+    if (v !== null && v !== undefined) {
+      if (Number(v) === 1) await redisCmd(['EXPIRE', key, '172800']).catch(() => {});
+      return Number(v) || 0;
+    }
+  } catch (e) { /* penghitung lokal tetap jalan */ }
+  return _webDay.get(key) || 0;
+}
+function webChatInfo(used) {
+  return { limit: WEB_DAILY_LIMIT, used, remaining: Math.max(0, WEB_DAILY_LIMIT - used) };
+}
 
 function parseCodes(raw) {
   const list = [];
@@ -25,7 +119,7 @@ function parseCodes(raw) {
           if (!item || typeof item !== 'object') continue;
           const code = String(item.code || '').trim();
           if (!code) continue;
-          list.push({ code, until: item.until ? String(item.until).trim() : null });
+          list.push({ code, until: item.until ? String(item.until).trim() : null, plan: [1,2,3].includes(Number(item.plan)) ? Number(item.plan) : 1 });
         }
       }
     } catch (e) { /* format salah -> daftar kosong */ }
@@ -35,8 +129,13 @@ function parseCodes(raw) {
     const p = part.trim();
     if (!p) continue;
     const i = p.indexOf(':');
-    if (i === -1) list.push({ code: p, until: null });
-    else list.push({ code: p.slice(0, i).trim(), until: p.slice(i + 1).trim() || null });
+    if (i === -1) list.push({ code: p, until: null, plan: 1 });
+    else {
+      const rest = p.slice(i + 1).trim();
+      const j = rest.lastIndexOf(':');
+      const plan = j > 0 && [1,2,3].includes(Number(rest.slice(j + 1))) ? Number(rest.slice(j + 1)) : 1;
+      list.push({ code: p.slice(0, i).trim(), until: (j > 0 && plan !== 1 || (j > 0 && rest.slice(j + 1) === '1') ? rest.slice(0, j) : rest) || null, plan });
+    }
   }
   return list;
 }
@@ -44,7 +143,7 @@ function parseCodes(raw) {
 function checkCode(code) {
   const c = String(code || '').trim();
   if (!c) return { valid: false, reason: 'invalid' };
-  const entry = parseCodes(process.env.PRO_CODES).find((e) => e.code === c);
+  const entry = parseCodes(process.env.PRO_CODES).find((e) => safeEqual(e.code, c));
   if (!entry) return { valid: false, reason: 'invalid' };
   if (entry.until) {
     const until = entry.until.includes('T')
@@ -54,7 +153,7 @@ function checkCode(code) {
       return { valid: false, reason: 'expired', until: entry.until };
     }
   }
-  return { valid: true, until: entry.until || null };
+  return { valid: true, until: entry.until || null, plan: entry.plan || 1, farvisPro: (entry.plan || 1) >= 2 };
 }
 
 async function readBody(req, limit) {
@@ -77,7 +176,7 @@ async function readBody(req, limit) {
   });
 }
 
-async function callGemini(apiKey, model, instructions, userText, image) {
+async function callGeminiOnce(apiKey, model, instructions, userText, image) {
   const allowed = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
   const m = allowed.includes(model) ? model : 'gemini-3.5-flash-lite';
   const parts = [{ text: instructions + '\n\n' + userText }];
@@ -86,24 +185,69 @@ async function callGemini(apiKey, model, instructions, userText, image) {
   }
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + m +
     ':generateContent?key=' + encodeURIComponent(apiKey);
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contents: [{ parts }] }),
-  });
+  // Gemini 3.8 Flash kadang menggantung >90 detik / membalas 503
+  // saat ramai (terbukti live 16 Des 2026 sore, sesudah reset kuota).
+  // Tanpa batas waktu, pengguna menunggu tanpa jawaban. Batasi 25
+  // detik per percobaan supaya bisa dicoba ulang / dialihkan.
+  const ctrl = new AbortController();
+  const timeoutMs = m === 'gemini-3.8-flash' ? (image ? 20000 : 10000) : 25000;
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let r;
+  try {
+    r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contents: [{ parts }] }),
+      signal: ctrl.signal,
+    });
+  } catch (e) {
+    const err = new Error('Gemini tidak membalas (timeout).');
+    err.status = 503;
+    err.transient = true;
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   const data = await r.json().catch(() => null);
   if (!r.ok) {
     const msg = (data && data.error && data.error.message) || ('Gemini membalas error (' + r.status + ')');
     const err = new Error(msg);
     err.status = r.status;
+    err.transient = [500, 502, 503, 504].includes(r.status);
     throw err;
   }
   const text = (data && data.candidates || [])
     .flatMap((c) => (c.content && c.content.parts) || [])
     .map((p) => p.text || '')
     .join('');
-  if (!text) throw new Error('Gemini tidak mengembalikan jawaban.');
+  if (!text) {
+    const err = new Error('Gemini tidak mengembalikan jawaban.');
+    err.status = 503;
+    err.transient = true;
+    throw err;
+  }
   return text;
+}
+
+/* Panggil Gemini dengan coba-ulang untuk gangguan sesaat (503 /
+   timeout), bukan untuk kuota habis (429 tidak dicoba ulang supaya
+   tidak membakar kuota). */
+async function callGemini(apiKey, model, instructions, userText, image) {
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const started = Date.now();
+    try {
+      return await callGeminiOnce(apiKey, model, instructions, userText, image);
+    } catch (e) {
+      lastErr = e;
+      // Timeout (menggantung 15 detik) jangan dicoba ulang: langsung
+      // alihkan supaya pengguna tidak menunggu semenit. Coba ulang
+      // hanya gangguan yang membalas cepat (mis. 503 sesaat).
+      if (!e.transient || attempt === 1 || Date.now() - started > 8000) throw e;
+      await new Promise((res) => setTimeout(res, 1200));
+    }
+  }
+  throw lastErr;
 }
 
 /* Ekstrak teks jawaban dari respons Kie — tahan terhadap beberapa bentuk:
@@ -247,28 +391,215 @@ async function callKie(apiKey, instructions, userText, image) {
 // model ditandai penuh (500/500 atau 20/20) sampai reset, supaya
 // penghitung tidak menampilkan angka kecil yang menyesatkan padahal
 // di Google sudah full. Batas 500/20 tetap perkiraan.
-async function recordGeminiUsage(model, exhausted) {
+async function recordUsage(payload) {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 1500);
     await fetch('https://farvis-ai.cacing-io-fahri.workers.dev/gemini-usage/record', {
       method: 'POST', signal: ctrl.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(exhausted ? { model, exhausted: true } : { model }),
+      headers: { 'Content-Type': 'application/json',
+        ...(process.env.FARVIS_INTERNAL_SECRET
+          ? { 'x-farvis-internal': process.env.FARVIS_INTERNAL_SECRET } : {}) },
+      body: JSON.stringify(payload),
     }).catch(() => null);
     clearTimeout(timer);
   } catch (e) { /* penghitung gagal tidak boleh menggagalkan jawaban */ }
 }
+const recordGeminiUsage = (model, exhausted) =>
+  recordUsage(exhausted ? { model, exhausted: true } : { model });
+// Penghitung Groq khusus developer (Bos): pemakaian hari ini dari
+// batas sekitar 100 permintaan/hari model utama gratis; 429 dari
+// Groq menandai penuh sampai reset. Pengguna biasa tidak lihat angka.
+// 429 Groq dibedakan: batas per-menit (TPM/RPM, sementara) TIDAK
+// boleh ditandai kuota harian penuh; hanya batas per-hari (RPD/TPD)
+// yang menandai penuh sampai reset. 429 tak dikenal = sementara.
+function groqRateKind(msg) {
+  const m = String(msg || '');
+  if (/per day|requests per day|tokens per day|\bRPD\b|\bTPD\b|daily/i.test(m)) return 'daily';
+  return 'minute';
+}
+function groqRetryAfterSec(msg, headers) {
+  const h = headers && headers.get ? Number(headers.get('retry-after')) : NaN;
+  if (Number.isFinite(h) && h > 0) return Math.min(3600, Math.ceil(h));
+  const m = String(msg || '').match(/try again in\s+(?:(\d+)m)?\s*([\d.]+)s/i);
+  if (m) return Math.min(3600, Math.max(1, Math.ceil((Number(m[1]||0)*60) + Number(m[2]||0))));
+  return 60;
+}
+const recordGroqUsage = (state) =>
+  recordUsage({ provider: 'groq', ...(state || {}) });
+const recordGroqVisionUsage = (state) =>
+  recordUsage({ provider: 'groq-vision', ...(state || {}) });
+
+const GROQ_MODEL = 'openai/gpt-oss-120b';
+const GROQ_VISION_MODEL = 'qwen/qwen3.8-27b';
+async function callGroq(apiKey, instructions, userText, image) {
+  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + apiKey,
+    },
+    body: JSON.stringify({
+      model: image && image.data ? GROQ_VISION_MODEL : GROQ_MODEL,
+      messages: [
+        // Vision Groq: batas token/menit gratis kecil dan tiap
+        // gambar dihitung 2.048 token, jadi instruksi dipadatkan
+        // agar satu panggilan tidak langsung kena 429.
+        { role: 'system', content: image && image.data
+          ? instructions.slice(0, 3500) + '\nBaca gambar sangat teliti termasuk tanda minus kecil, pangkat, akar, dan semua pilihan. Jawab pertama, lalu langkah singkat. Jangan sebut nama model/sumber.'
+          : instructions },
+        { role: 'user', content: image && image.data ? [
+          { type: 'text', text: userText },
+          { type: 'image_url', image_url: { url: 'data:' + (image.mimeType || 'image/png') + ';base64,' + image.data } },
+        ] : userText },
+      ],
+      temperature: image && image.data ? 0.7 : 0.2,
+      reasoning_effort: 'low',
+      max_completion_tokens: 3000,
+    }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) {
+    const raw = data && data.error && (data.error.message || data.error);
+    const msg = (typeof raw === 'string' ? raw : null) ||
+      ('Groq membalas error (' + r.status + ')');
+    const err = new Error(msg);
+    err.status = r.status;
+    if (r.status === 429) {
+      err.rateKind = groqRateKind(msg);
+      err.retryAfterSec = groqRetryAfterSec(msg, r.headers);
+    }
+    throw err;
+  }
+  const ch = data && Array.isArray(data.choices) ? data.choices[0] : null;
+  const text = ch && ch.message && typeof ch.message.content === 'string'
+    ? ch.message.content.trim() : '';
+  if (!text) throw new Error('Groq tidak mengembalikan jawaban.');
+  return text;
+}
+// Satu percobaan Groq + pencatatan penghitung developer.
+// Mengembalikan teks, atau melempar error berstatus (429 = penuh).
+async function tryGroq(instructions, userText, image) {
+  const record = image && image.data ? recordGroqVisionUsage : recordGroqUsage;
+  const key = process.env.GROQ_API_KEY;
+  if (!key) {
+    const err = new Error('Kunci API server belum diisi, hubungi developer.');
+    err.status = 500;
+    throw err;
+  }
+  let recorded = false;
+  try {
+    return await callGroq(key, instructions, userText, image);
+  } catch (e) {
+    if (e && (e.status === 429 || /rate limit|quota|too many requests/i.test(String(e.message || '')))) {
+      recorded = true;
+      const kind = e.rateKind || groqRateKind(e.message);
+      if (kind === 'daily') await record({ exhausted: true, rateKind: 'daily' });
+      else await record({ temporary: true, rateKind: 'minute', retryAfterSec: e.retryAfterSec || groqRetryAfterSec(e.message) });
+      e.rateKind = kind;
+    }
+    throw e;
+  } finally {
+    if (!recorded) await record({});
+  }
+}
+
+
+const YUPI_MODELS = {
+  'yupi-deepseek': { env: 'YUPI_DEEPSEEK_API_KEY', model: 'deepseek/deepseek-v4.1-flash-1214', label: 'DeepSeek' },
+  'yupi-qwen': { env: 'YUPI_QWEN_API_KEY', model: 'qwen/qwen3.7-flash', label: 'Qwen' },
+  'yupi-claude': { env: 'YUPI_CLAUDE_API_KEY', model: 'anthropic/claude-sonnet-5.5', label: 'Claude' },
+  'yupi-gpt': { env: 'YUPI_GPT_API_KEY', model: 'openai/gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+};
+async function callYupiOnce(apiKey, model, label, instructions, userText, image) {
+  const r = await fetch('https://gateway.yupi.ai.id/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: 'system', content: instructions },
+        { role: 'user', content: image && image.data ? [
+          { type: 'text', text: userText },
+          { type: 'image_url', image_url: { url: 'data:' + (image.mimeType || 'image/png') + ';base64,' + image.data } },
+        ] : userText },
+      ],
+      temperature: 0.2,
+      max_tokens: 3000,
+    }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) {
+    const raw = data && data.error && (data.error.message || data.error);
+    const err = new Error((typeof raw === 'string' ? raw : null) || (label + ' membalas error (' + r.status + ')'));
+    err.status = r.status;
+    throw err;
+  }
+  const ch = data && Array.isArray(data.choices) ? data.choices[0] : null;
+  let text = ch && ch.message ? ch.message.content : '';
+  if (Array.isArray(text)) text = text.map((c) => (c && c.text) || '').join('');
+  text = String(text || '').trim();
+  if (!text) throw new Error(label + ' tidak mengembalikan jawaban.');
+  return text;
+}
+// Gateway kadang membalas 429/5xx sesaat (Qwen Bos 16 Des 2026:
+// "Kuota server habis" lalu "Server AI sedang sibuk" padahal kredit
+// masih banyak). Coba ulang beberapa kali dengan jeda sebelum menyerah.
+async function callYupi(apiKey, model, label, instructions, userText, image) {
+  let lastErr;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await callYupiOnce(apiKey, model, label, instructions, userText, image);
+    } catch (e) {
+      lastErr = e;
+      const st = e && e.status;
+      const transient = st === 429 || st === 500 || st === 502 || st === 503 || st === 504 ||
+        /tidak mengembalikan jawaban/i.test(String((e && e.message) || ''));
+      if (!transient || attempt === 3) throw e;
+      await new Promise((resolve) => setTimeout(resolve, 1200 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+async function tryYupi(engine, instructions, userText, image) {
+  const cfg = YUPI_MODELS[engine];
+  const key = process.env[cfg.env];
+  if (!key) {
+    const err = new Error('Kunci API server belum diisi, hubungi developer.');
+    err.status = 500;
+    throw err;
+  }
+  return callYupi(key, cfg.model, cfg.label, instructions, userText, image);
+}
 
 module.exports = async (req, res) => {
+  // CORS: chat versi tes di website (GitHub Pages) memanggil server ini
+  // dari browser; tanpa header ini browser memblokir respons (16 Des 2026).
+  const origin = String((req.headers && req.headers.origin) || '');
+  if (origin === 'https://fauzanfahri273-a11y.github.io') {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Vary', 'Origin');
+  }
+  if (req.method === 'OPTIONS') { res.status(204).end(); return; }
   res.setHeader('Content-Type', 'application/json');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'POST') {
     res.status(405).json({ ok: false, error: 'Method tidak diizinkan' });
     return;
   }
+  if (rateLimited(req, 'generate', 180)) {
+    res.status(429).json({ ok: false, error: 'Sedang ramai, tunggu sebentar lalu coba lagi.', rateKind: 'minute', retryAfterSec: 60 });
+    return;
+  }
   const body = await readBody(req, 10 * 1024 * 1024);
+  const engine = String(body.engine || '');
   const plan = String(body.plan || 'free');
-  if (plan === 'pro') {
+  // Engine berbayar wajib Pro/developer, apa pun plan yang dikirim
+  // klien. Plan 'free' + engine 'kie' dari pemanggil langsung ditolak.
+  if (plan === 'pro' || engine === 'kie' || YUPI_MODELS[engine]) {
     const result = checkCode(body.code);
     // Akun developer Farvis Agent: idToken Google diverifikasi ke Google,
     // email harus email developer dan audience harus web client FARVIS AI.
@@ -279,6 +610,7 @@ module.exports = async (req, res) => {
         const info = await tr.json().catch(() => null);
         devOk = !!(tr.ok && info &&
           info.aud === '884120806452-qbns0r8r49d1450iqvveuj3g68v67t9c.apps.googleusercontent.com' &&
+          (info.iss === 'accounts.google.com' || info.iss === 'https://accounts.google.com') &&
           String(info.email || '').toLowerCase() === 'fauzanfahri273@gmail.com' &&
           (info.email_verified === true || info.email_verified === 'true') &&
           Number(info.exp || 0) * 1000 > Date.now());
@@ -292,22 +624,70 @@ module.exports = async (req, res) => {
       return;
     }
   }
-  const engine = String(body.engine || '');
-  const instructions = String(body.instructions || '');
-  const userText = String(body.userText || '');
+  // Semua AI adalah Farvis (Bos 16 Des 2026): saat ditanya identitas,
+  // jawab sebagai Farvis, bukan nama model aslinya.
+  const identity = 'IDENTITAS: Kamu adalah Farvis, asisten AI Farvis Agent. '
+    + 'Kalau ditanya siapa kamu, nama kamu, atau model apa yang dipakai, jawab bahwa kamu Farvis. '
+    + 'Jangan pernah mengaku sebagai model atau perusahaan lain (misalnya Gemini, GPT, Claude, DeepSeek, Qwen, Groq, Google, OpenAI, Anthropic). '
+    + 'You are Farvis, the Farvis Agent assistant. If asked who you are or what model you are, answer that you are Farvis; never claim to be another model or company.\n';
+  const instructions = identity + String(body.instructions || '').slice(0, 40000);
+  const userText = String(body.userText || '').slice(0, 40000);
+  if (body.image && (!/^image\/(png|jpeg|jpg|webp|gif)$/.test(String(body.image.mimeType || '')) ||
+      typeof body.image.data !== 'string' || body.image.data.length > 8000000)) {
+    res.status(400).json({ ok: false, error: 'Gambar tidak valid.' });
+    return;
+  }
   if (!instructions && !userText) {
     res.status(400).json({ ok: false, error: 'Perintah kosong.' });
     return;
   }
+  // Chat tes website (gratis, dari origin website) dibatasi per hari;
+  // APK dan model Pro tidak kena batas ini.
+  const isWebFreeChat = origin === WEB_ORIGIN && engine === 'gemini' && plan !== 'pro';
+  if (isWebFreeChat) {
+    const used = await webChatUsed(req);
+    if (used >= WEB_DAILY_LIMIT) {
+      res.status(429).json({
+        ok: false,
+        error: 'Batas chat gratis di website sudah habis. Unduh aplikasi Farvis Agent untuk melanjutkan.',
+        webChat: webChatInfo(used),
+      });
+      return;
+    }
+  }
   try {
     let text;
-    if (engine === 'kie') {
-      const key = process.env.KIE_API_KEY;
-      if (!key) {
-        res.status(500).json({ ok: false, error: 'Kunci API server belum diisi, hubungi developer.' });
+    let fallback = null;
+    if (engine === 'groq') {
+      // Cadangan tersembunyi: hanya worker otak Farvis yang boleh
+      // memanggilnya (fallback:true), bukan mode pengguna. Gambar
+      // diarahkan ke model vision Groq, teks ke model teks Groq.
+      if (body.fallback !== true) {
+        res.status(400).json({ ok: false, error: 'Engine tidak dikenal.' });
         return;
       }
-      text = await callKie(key, instructions, userText, body.image || null);
+      text = await tryGroq(instructions, userText, body.image || null);
+      fallback = body.image && body.image.data ? 'groq-vision' : 'groq';
+    } else if (YUPI_MODELS[engine]) {
+      text = await tryYupi(engine, instructions, userText, body.image || null);
+    } else if (engine === 'kie') {
+      // GPT-6.2 Sol: key Yupi Bos dulu (kredit jalur lama habis);
+      // jalur lama hanya cadangan bila key Yupi belum ada/gagal.
+      if (process.env.YUPI_GPT_API_KEY) {
+        try {
+          text = await tryYupi('yupi-gpt', instructions, userText, body.image || null);
+        } catch (e) {
+          if (!process.env.KIE_API_KEY) throw e;
+          text = await callKie(process.env.KIE_API_KEY, instructions, userText, body.image || null);
+        }
+      } else {
+        const key = process.env.KIE_API_KEY;
+        if (!key) {
+          res.status(500).json({ ok: false, error: 'Kunci API server belum diisi, hubungi developer.' });
+          return;
+        }
+        text = await callKie(key, instructions, userText, body.image || null);
+      }
     } else if (engine === 'gemini') {
       const key = process.env.GEMINI_API_KEY;
       if (!key) {
@@ -320,19 +700,39 @@ module.exports = async (req, res) => {
       try {
         text = await callGemini(key, geminiModel, instructions, userText, body.image || null);
       } catch (e) {
-        if (e && (e.status === 429 || /quota|resource_exhausted|too many requests/i.test(String(e.message || '')))) {
-          quotaExhausted = true;
-          await recordGeminiUsage(geminiModel, true);
+        const isQuota = e && (e.status === 429 || /quota|resource_exhausted|too many requests/i.test(String(e.message || '')));
+        if (isQuota) quotaExhausted = true;
+        if (isQuota) await recordGeminiUsage(geminiModel, true);
+        // Mode Gemini pilihan pengguna = 3.8 Flash. Model itu kadang
+        // 503/menggantung saat ramai walau kuota sudah reset
+        // (terbukti 16 Des 2026 sore). Supaya Gemini tetap bisa
+        // dipakai, alihkan ke Gemini Flash Lite (keluarga Gemini
+        // yang sama, kuota terpisah) dan tandai fallback-nya jujur.
+        if (geminiModel === 'gemini-3.8-flash' && (isQuota || e.transient)) {
+          text = await callGemini(key, 'gemini-3.5-flash-lite', instructions, userText, body.image || null);
+          fallback = 'gemini-flash-lite';
+          await recordGeminiUsage('gemini-3.5-flash-lite');
+        } else if (isQuota && geminiModel === 'gemini-3.5-flash-lite' && process.env.GROQ_API_KEY) {
+          // Rantai Bos: OCR lokal Farvis + AI analisis gambar
+          // (Gemini Flash Lite, atau vision Groq bila Gemini habis)
+          // -> Farvis memeriksa/menentukan -> Groq teks membantu
+          // bila perlu. Setelah reset, Flash Lite lagi karena
+          // Gemini dicoba duluan.
+          text = await tryGroq(instructions, userText, body.image || null);
+          fallback = body.image && body.image.data ? 'groq-vision' : 'groq';
+        } else {
+          throw e;
         }
-        throw e;
       } finally {
-        if (!quotaExhausted) await recordGeminiUsage(geminiModel);
+        if (!quotaExhausted && !fallback) await recordGeminiUsage(geminiModel);
       }
     } else {
       res.status(400).json({ ok: false, error: 'Engine tidak dikenal.' });
       return;
     }
-    res.status(200).json({ ok: true, text });
+    const out = fallback ? { ok: true, text, fallback } : { ok: true, text };
+    if (isWebFreeChat) out.webChat = webChatInfo(await webChatIncrement(req));
+    res.status(200).json(out);
   } catch (e) {
     const status = e && e.status;
     let msg = (e && e.message) || 'AI server gagal.';
@@ -340,10 +740,15 @@ module.exports = async (req, res) => {
        modelnya saja (GPT-6.2 Sol). Bersihkan dari pesan apa pun, termasuk
        pesan asli dari penyedia. */
     msg = String(msg).replace(/Kie\.ai/gi, 'GPT-6.2 Sol').replace(/\bKie\b/g, 'GPT-6.2 Sol');
+    // Groq cadangan tersembunyi: namanya tidak boleh bocor ke pengguna.
+    msg = msg.replace(/\bGroq\b/gi, 'Farvis AI');
+    msg = msg.replace(/YupiAI|\bYupi\b/gi, 'Farvis');
     if (status === 401 || status === 403) msg = 'Kunci API server bermasalah, hubungi developer.';
-    else if (status === 429) msg = 'Kuota Gemini hari ini habis. Kuota reset sekitar pukul 15.00 WIB.';
-    else if (status === 503) msg = 'Server AI sedang sibuk, coba lagi sebentar lagi.';
-    else if (/insufficient|balance isn.t enough|top up/i.test(msg)) msg = 'Saldo kredit GPT-6.2 Sol habis — perlu top up, hubungi developer.';
-    res.status(502).json({ ok: false, error: msg });
+    else if (status === 429 && e.rateKind === 'minute') msg = 'Sedang ramai, tunggu sebentar lalu coba lagi.';
+    else if (status === 429 && YUPI_MODELS[engine]) msg = 'Server AI sedang sibuk. Coba lagi sebentar lagi ya.';
+    else if (status === 429) msg = 'Kuota server habis. Coba lagi nanti ya.';
+    else if (status === 503 || status === 502 || status === 504) msg = 'Server AI sedang sibuk, coba lagi sebentar lagi.';
+    else if (/insufficient|balance isn.t enough|top up/i.test(msg)) msg = 'Kuota server habis. Coba lagi nanti ya.';
+    res.status(502).json({ ok: false, error: msg, rateKind: e.rateKind || undefined, retryAfterSec: e.retryAfterSec || undefined });
   }
 };
