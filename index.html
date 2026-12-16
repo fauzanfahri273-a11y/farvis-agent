@@ -124,12 +124,13 @@ footer{border-top:1px solid var(--line);padding:34px 0;color:var(--mut);font-siz
 </div></div></section>
 
 <section id="coba"><div class="wrap">
-<h2>Coba Chat</h2><p class="sub">Langsung dari browser, tanpa install. Versi tes ini memakai Gemini gratis; tujuh model lengkap ada di aplikasi Android.</p>
+<h2>Coba Chat</h2><p class="sub">Langsung dari browser, tanpa install. Versi tes ini memakai Gemini gratis dan dibatasi 3 pesan per pengunjung per hari; tujuh model lengkap ada di aplikasi Android.</p>
 <div class="chatbox">
 <div class="chathead"><img src="assets/logo.png" alt=""><b>Farvis Agent</b>
 <select id="model"><option value="gemini">Gemini · Gratis</option><option value="gpt">GPT-6.2 Sol · Pro</option></select></div>
 <div id="msgs"><div class="m ai">Halo! Saya Farvis Agent. Mau ngobrolin apa hari ini?</div></div>
 <form class="chatform" id="chatform"><input id="q" placeholder="Tulis pesan…" autocomplete="off"><button type="submit" aria-label="Kirim">↑</button></form>
+<p class="note" id="webquota" style="padding:0 18px 14px;margin:0"></p>
 </div></div></section>
 
 <section id="harga" style="background:var(--soft)"><div class="wrap">
@@ -169,12 +170,37 @@ Farvis Agent — asisten AI FARVIS.<br>
 const API='https://farvis-ai.vercel.app/api/pro/generate';
 const msgs=document.getElementById('msgs');
 function add(t,who){const d=document.createElement('div');d.className='m '+who;d.textContent=t;msgs.appendChild(d);msgs.scrollTop=msgs.scrollHeight;return d;}
+// Batas chat tes website: 3 pesan gratis per pengunjung per hari
+// (ditegakkan server per IP; penghitung browser ini lapisan kedua
+// sekaligus penampil sisa batas yang jujur).
+const WEB_LIMIT=3;
+const WEB_LIMIT_MSG='Batas chat gratis di website sudah habis. Unduh aplikasi Farvis Agent untuk melanjutkan.';
+const APK_URL='https://github.com/fauzanfahri273-a11y/farvis-agent/releases/download/v8.58/farvis-agent.apk';
+function webDay(){return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(new Date());}
+function webUsedLocal(){try{const s=JSON.parse(localStorage.getItem('farvis_web_chat')||'null');return s&&s.day===webDay()?Math.min(WEB_LIMIT,s.used||0):0;}catch(e){return 0;}}
+function webSaveLocal(used){try{localStorage.setItem('farvis_web_chat',JSON.stringify({day:webDay(),used}));}catch(e){}}
+function showWebQuota(remaining){
+  const el=document.getElementById('webquota');
+  el.textContent=remaining>0
+    ?'Sisa chat gratis hari ini: '+remaining+' dari '+WEB_LIMIT+' pesan.'
+    :'Sisa chat gratis hari ini: 0 dari '+WEB_LIMIT+' pesan. '+WEB_LIMIT_MSG;
+}
+function showLimitBubble(el){
+  el.textContent=WEB_LIMIT_MSG+' ';
+  const a=document.createElement('a');a.href=APK_URL;a.textContent='Unduh APK';a.style.fontWeight='700';
+  el.appendChild(a);
+}
+showWebQuota(WEB_LIMIT-webUsedLocal());
 document.getElementById('chatform').addEventListener('submit',async e=>{
   e.preventDefault();
   const q=document.getElementById('q');const text=q.value.trim();if(!text)return;
+  const model=document.getElementById('model').value;
+  if(model!=='gpt'&&webUsedLocal()>=WEB_LIMIT){
+    q.value='';add(text,'me');showLimitBubble(add('','ai'));showWebQuota(0);
+    msgs.scrollTop=msgs.scrollHeight;return;
+  }
   q.value='';add(text,'me');
   const wait=add('Farvis sedang berpikir…','ai');
-  const model=document.getElementById('model').value;
   const code=localStorage.getItem('farvis_pro_code')||'';
   try{
     const r=await fetch(API,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
@@ -183,7 +209,18 @@ document.getElementById('chatform').addEventListener('submit',async e=>{
       instructions:'Kamu Farvis Agent, asisten AI yang ramah. Jawab dalam bahasa pengguna, singkat dan jelas.',
       userText:text})});
     const d=await r.json().catch(()=>({}));
-    wait.textContent=d.ok?d.text:('Maaf, '+(d.error||'server sedang bermasalah, coba lagi sebentar lagi.'));
+    if(d.webChat&&typeof d.webChat.remaining==='number'){
+      webSaveLocal(Math.max(webUsedLocal(),d.webChat.used||0));
+      showWebQuota(Math.min(d.webChat.remaining,WEB_LIMIT-webUsedLocal()));
+    }
+    if(d.ok){
+      wait.textContent=d.text;
+      if(model!=='gpt'&&!d.webChat){webSaveLocal(webUsedLocal()+1);showWebQuota(WEB_LIMIT-webUsedLocal());}
+    }else if(d.webChat&&d.webChat.remaining===0){
+      showLimitBubble(wait);
+    }else{
+      wait.textContent='Maaf, '+(d.error||'server sedang bermasalah, coba lagi sebentar lagi.');
+    }
   }catch(err){wait.textContent='Maaf, koneksi ke server gagal. Coba lagi sebentar lagi.';}
   msgs.scrollTop=msgs.scrollHeight;
 });
