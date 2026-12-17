@@ -92,7 +92,7 @@ footer{border-top:1px solid var(--line);padding:34px 0;color:var(--mut);font-siz
 <header><div class="wrap nav">
 <img src="assets/logo-ikon.png" alt="Farvis Agent"><b>Farvis Agent</b>
 <nav><a href="#fitur">Fitur</a><a href="#model">Model</a><a href="#coba">Coba Chat</a><a href="#harga">Harga</a><a href="#masuk">Masuk</a></nav>
-<a class="btn" style="margin-left:18px;padding:9px 18px" href="https://github.com/fauzanfahri273-a11y/farvis-agent/releases/download/v8.82/farvis-agent.apk">Unduh APK</a>
+<a class="btn" style="margin-left:18px;padding:9px 18px" href="https://github.com/fauzanfahri273-a11y/farvis-agent/releases/download/v8.83/farvis-agent.apk">Unduh APK</a>
 </div></header>
 
 <div class="wrap hero">
@@ -100,7 +100,7 @@ footer{border-top:1px solid var(--line);padding:34px 0;color:var(--mut);font-siz
 <h1>Asisten AI pribadi,<br>selalu siap membantu.</h1>
 <p>Tujuh model AI dalam satu aplikasi: membantu soal dan foto soal, panel melayang di aplikasi lain, memori pribadi, dan konektor — langsung dari HP Android.</p>
 <div class="cta">
-<a class="btn" href="https://github.com/fauzanfahri273-a11y/farvis-agent/releases/download/v8.82/farvis-agent.apk">Unduh APK Android (v8.82)</a>
+<a class="btn" href="https://github.com/fauzanfahri273-a11y/farvis-agent/releases/download/v8.83/farvis-agent.apk">Unduh APK Android (v8.83)</a>
 <a class="btn ghost" href="#coba">Coba chat di web</a>
 </div>
 <div class="shots">
@@ -193,7 +193,7 @@ function add(t,who){const d=document.createElement('div');d.className='m '+who;d
 // sekaligus penampil sisa batas yang jujur).
 const WEB_LIMIT=3;
 const WEB_LIMIT_MSG='Batas chat gratis di website sudah habis. Unduh aplikasi Farvis Agent untuk melanjutkan.';
-const APK_URL='https://github.com/fauzanfahri273-a11y/farvis-agent/releases/download/v8.82/farvis-agent.apk';
+const APK_URL='https://github.com/fauzanfahri273-a11y/farvis-agent/releases/download/v8.83/farvis-agent.apk';
 function webDay(){return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(new Date());}
 function webUsedLocal(){try{const s=JSON.parse(localStorage.getItem('farvis_web_chat')||'null');return s&&s.day===webDay()?Math.min(WEB_LIMIT,s.used||0):0;}catch(e){return 0;}}
 function webSaveLocal(used){try{localStorage.setItem('farvis_web_chat',JSON.stringify({day:webDay(),used}));}catch(e){}}
